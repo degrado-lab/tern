@@ -1,12 +1,15 @@
-# Tertiary structure Enhancement through Repeated application of neural Networks (TERN) 
+# Templating Enabled by Repeated application of neural Networks (TERN) 
 
-An iterative protein optimization workflow for covalently reactive, multistate, 
-and cross-reactive binders.
+Like a migratory tern that seasonally migrates between habitats for foraging and 
+breeding, a little protein can traverse great distances by moving iteratively through 
+sequence and structure space. This iterative protein optimization workflow passes 
+between MPNN-sequence design and parallel all atom structure to jointly optimize
+scaffold coordinates and sequence for the design of cross-reactive binders, proteins
+that adopt multiple states, or proteins incorporating noncanonical amino acids.
+This workflow was specifically intended for the  optimization of proteins that bind
+or interact with other proteins or ligands.
 
-This workflow targets optimization of proteins that bind or interact with other 
-proteins or ligands, using all atom sequence design and structure prediction methods.
-
-A config-driven iterative protein design loop. **LASErMPNN** designs sequences
+The iterative protein design loop is config-driven. **LASErMPNN** designs sequences
 onto a backbone, a structure predictor folds them, configurable metrics filter
 and rank the results, and the top design's structure becomes the next
 generation's starting point.
@@ -110,7 +113,7 @@ Apptainer install cannot run one container from inside another.
 | Role | Contents | Where it comes from |
 |---|---|---|
 | `designpipe.sif` | This package: orchestration, scoring, selection (CPU only) | `container/designpipe.def` |
-| mpnn image | LASErMPNN (GPU) | supplied by you |
+| mpnn image | LASErMPNN (GPU) | [NISE-apptainer](https://huggingface.co/benf549/NISE) |
 | esmfold2 image | ESMFold2 (GPU) | [esmfold2-apptainer](https://github.com/magnusbauer/esmfold2-apptainer) |
 
 The esmfold2 image is only needed under `runtime.predictor: esmfold2`. Boltz-2
