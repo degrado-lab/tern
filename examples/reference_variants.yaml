@@ -1,0 +1,163 @@
+# =============================================================================
+# reference_variants.yaml — every variant overlay type, in one config.
+#
+# REFERENCE ONLY — this does not load as-is. The `templates:` entry points
+# at a .cif path that must exist, and config validation checks that. Point
+# it at a real file (or delete that variant) before using this as a
+# starting config. Boltz-only: templates, constraints and properties have
+# no ESMFold2 equivalent and af3_builder.py rejects them.
+#
+# Scenario: designing a peptide binder (chain B) against a receptor
+# ectodomain (chain A).
+# Each sequence is predicted four ways:
+#
+#   free            — unconstrained, no template, no affinity
+#   covalent        — covalent bond between Tyr8-OH (B) and Tyr89-OH (A)
+#   crystal_seeded  — template from an apo crystal structure to bias toward
+#                     a known binding mode
+#   affinity_probe  — affinity readout against the small-molecule probe (C)
+#
+# All four variants share the same base MSA and ligand settings.
+# Each variant replaces (not extends) the relevant top-level block.
+# =============================================================================
+
+campaign:
+  name: binder_overlays
+  max_generations: 10
+  designs_per_generation: 10
+  winners_per_generation: 3
+  starting_pdb: templates/starting.pdb   # EDIT
+
+runtime:
+  backend: local
+  predictor: boltz
+  containers:
+    mpnn: /path/to/mpnn.sif   # EDIT
+  local:
+    max_wall_hours: 24
+    auto_shutdown: false
+
+mpnn:
+  designable_residues: "B1-7 B9-82"
+  disabled_residues: "C,X"
+  sequence_temp: 0.5
+  fix_beta: true
+
+prediction:
+  chains_to_predict: [A, B]
+  msa:
+    A: /path/to/target_msa.csv   # EDIT
+    B: empty
+  diffusion_samples: 3
+  max_parallel_samples: 3
+
+  # ── Base sequence overrides ─────────────────────────────────────────────
+  # Applied to every variant unless the variant supplies its own sequences
+  # block that overrides the same chain.  Here we phosphorylate Ser12 on
+  # the peptide in all variants by default.
+  sequences:
+    B:
+      modifications:
+        - position: 12
+          ccd: SEP            # phosphoserine
+
+  # ── Variants ─────────────────────────────────────────────────────────────
+  variants:
+
+    # 1. Unconstrained baseline — no overrides at all; inherits base
+    #    sequences (phospho-Ser12) and no constraints, templates, or
+    #    properties.
+    - name: free
+
+    # 2. Covalent constraint — adds a bond between chain-B Tyr8 and
+    #    chain-A Tyr89.  The constraints block here *replaces* the base
+    #    (which has none), so only this bond constraint is active.
+    - name: covalent
+      constraints:
+        - bond:
+            atom1: [B, 8, OH]
+            atom2: [A, 89, OH]
+
+    # 3. Crystal-seeded — provides a structural template from an apo
+    #    crystal structure to bias the prediction toward a known
+    #    binding mode.  Inherits base sequences and no constraints.
+    #    The templates block replaces any base templates (none here).
+    - name: crystal_seeded
+      templates:
+        - cif: /path/to/reference_apo.cif   # EDIT — must exist at config load
+          chain_id: [A]
+
+    # 4. Affinity probe — adds a small-molecule ligand (chain C) and
+    #    requests affinity prediction against it.  Also overrides the
+    #    peptide modifications block for this variant only: the
+    #    phosphoserine is replaced by a sulfotyrosine at position 8
+    #    in addition to the base Ser12 modification.
+    #    The ligands block replaces the base (none).
+    #    The properties block replaces the base (none).
+    - name: affinity_probe
+      ligands:
+        - id: C
+          ccd: STY                # sulfotyrosine probe
+      sequences:
+        B:
+          modifications:
+            - position: 8
+              ccd: TYS            # sulfotyrosine at 8
+            - position: 12
+              ccd: SEP            # keep phosphoserine at 12
+      properties:
+        - affinity:
+            binder: C
+
+
+# ── Metrics ──────────────────────────────────────────────────────────────────
+metrics:
+  # Per-variant confidence scores — one ledger column per variant
+  # (iptm__free, iptm__covalent, iptm__crystal_seeded, iptm__affinity_probe)
+  - {name: iptm, source: confidence_json, key: iptm, per_variant: true}
+  - {name: ptm,  source: confidence_json, key: ptm,  per_variant: true}
+
+  # Structural metrics computed against a single variant
+  - name: protein_ca_rmsd
+    source: alignment_rmsd
+    variant: free
+    align_on:   {chain: A, atom_names: [CA]}
+    measure_on: {chain: A, atom_names: [CA]}
+
+  # Distance between the two atoms involved in the covalent constraint —
+  # computed on the covalent variant prediction.
+  - name: OH_distance
+    source: atom_pair_distance
+    variant: covalent
+    atom_a: {chain: B, resnum: 8, name: OH}
+    atom_b: {chain: A, resnum: 89, name: OH}
+
+  # Affinity score from the affinity_probe variant
+  - name: affinity_prob
+    source: confidence_json
+    key: affinity_probability_binary
+    variant: affinity_probe
+
+  # Derived: average iptm across the free and covalent variants
+  - name: iptm_mean
+    source: derived
+    expression: "(iptm__free + iptm__covalent) / 2"
+
+  # Derived: composite binding quality — lower is better
+  - name: composite_binding
+    source: derived
+    expression: "(1 - iptm__free) * OH_distance"
+
+
+# ── Filter ───────────────────────────────────────────────────────────────────
+filter:
+  - {metric: ptm__free,    op: ">",  value: 0.75}
+  - {metric: protein_ca_rmsd, op: "<",  value: 3.0}
+  - {metric: OH_distance,  op: "<",  value: 8.0}
+  - {metric: affinity_prob, op: ">", value: 0.5}
+
+# ── Selection ─────────────────────────────────────────────────────────────────
+select:
+  sort_by: composite_binding
+  direction: asc
+  top_n: 3

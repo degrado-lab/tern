@@ -1,0 +1,130 @@
+# ============================================================
+# Iterative design campaign — SLURM backend, ESMFold2 predictor.
+#
+# The recommended starting point. Copy it into an empty campaign directory
+# as config.yaml, put your starting structure next to it, and edit every
+# line marked EDIT.
+#
+# Companion examples:
+#   config_showcase.yaml        every feature, heavily commented
+#   config_local_boltz.yaml     one GPU machine, Boltz-2 predictor
+#   config_ortholog_panel.yaml  fixed-sequence partners varying per variant
+#   reference_variants.yaml     Boltz-only overlays (bonds, templates, affinity)
+# ============================================================
+
+campaign:
+  name: my_campaign
+  max_generations: 10
+  designs_per_generation: 10
+  winners_per_generation: 1
+  starting_pdb: templates/starting.pdb   # EDIT — relative to this config
+
+runtime:
+  backend: slurm
+  predictor: esmfold2
+
+  # EDIT — container paths as seen from the compute node.
+  containers:
+    mpnn:     /path/to/containers/mpnn.sif
+    esmfold2: /path/to/containers/esmfold2.sif
+
+  slurm:
+    # EDIT — confirm the gres string against: sinfo -o "%P %G"
+    # An unmatched --gres leaves the job pending indefinitely with no error.
+    partition: gpu
+    gres: gpu:1
+    cpus_per_task: 8
+    mem: 96G
+    time: "4:00:00"
+    # account: your_allocation    # only if your site requires one
+
+mpnn:
+  designable_residues: "A1-A15 A17-A148"    # EDIT
+  disabled_residues: "C"
+  sequence_temp: 1.0
+  first_shell_sequence_temp: null
+  fix_beta: true
+  weights: null
+  extra_args: []
+  # mpnn_python: /opt/venv/bin/python
+  #   Only if LASErMPNN lives in a virtual environment inside the image
+  #   rather than on its PATH. Find it with:
+  #     apptainer exec mpnn.sif find / -name python -path '*/.venv/*'
+
+# What to fold. Drives input construction for whichever predictor is
+# configured — af3_builder.py (ESMFold2) or yaml_builder.py (Boltz)
+# consume this same block.
+prediction:
+  chains_to_predict: [A]
+  msa: empty        # ESMFold2 runs single-sequence
+
+  # Each variant is predicted separately per design. Names must not
+  # contain '__' (reserved as the metric column separator).
+  variants:
+    - name: bound
+      ligands: [{id: B, ccd: ATP}]    # EDIT — or use `smiles:` instead
+    - name: empty
+
+# ESMFold2 inference-time compute. Accuracy scales with num_loops and
+# num_sampling_steps; lower them if a generation exceeds walltime.
+esmfold2:
+  num_diffusion_samples: 5
+  num_loops: 20
+  num_sampling_steps: 100
+  seed: 0
+  full_metrics: true      # writes per-token pLDDT, PAE and distogram
+                          # logits to *_full_metrics.pkl per sample
+  esmc_precision: bf16
+  # model: ESMFold2       # pin the checkpoint explicitly if needed
+
+metrics:
+  # Confidence JSON fields. plddt_mean/ptm/iptm are scalars; chain_ptm /
+  # chain_iptm / chain_pair_iptm are arrays indexed by chain order — here
+  # 0 = chain A (protein), 1 = chain B (ligand).
+  - {name: plddt_mean, source: confidence_json, key: plddt_mean, per_variant: true}
+  - {name: ptm,        source: confidence_json, key: ptm,        per_variant: true}
+  - {name: iptm,       source: confidence_json, key: iptm,       variant: bound}
+
+  # Per-chain pTM — meaningful for the single-chain apo variant, where
+  # whole-complex iPTM is undefined (iPTM is an inter-chain quantity).
+  - {name: chain_a_ptm, source: confidence_json, key: chain_ptm.0, per_variant: true}
+
+  # Direct protein<->ligand interface confidence: more specific than
+  # whole-complex iPTM for a ligand-binding campaign.
+  - name: protein_ligand_iptm
+    source: confidence_json
+    key: chain_pair_iptm.0.1
+    variant: bound
+
+  - name: protein_ca_rmsd
+    source: alignment_rmsd
+    variant: bound
+    align_on:   {chain: A, atom_names: [CA]}
+    measure_on: {chain: A, atom_names: [CA]}
+
+  - name: ligand_displacement
+    source: postalign_atom_rmsd
+    variant: bound
+    align_on:   {selector: protein, atom_names: [CA]}
+    measure_on: {resname: ATP, exclude_elements: [H]}    # EDIT to match your ligand
+    matching: by_atom_name
+
+  - name: average_plddt
+    source: derived
+    expression: "(plddt_mean__bound + plddt_mean__empty) / 2"
+
+# EDIT — these thresholds are illustrative, not calibrated. Run one
+# generation, inspect the resulting metrics.csv distributions, and set
+# them from real data. In particular chain_pair_iptm is a narrower,
+# harder score than whole-complex iptm and needs its own scale.
+filter:
+  - {metric: protein_ligand_iptm, op: ">", value: 0.3}
+  - {metric: chain_a_ptm__empty,  op: ">", value: 0.7}
+  - {metric: plddt_mean__empty,   op: ">", value: 0.7}
+  - {metric: protein_ca_rmsd,     op: "<", value: 3.0}
+  - {metric: ligand_displacement, op: "<", value: 5.0}
+
+select:
+  sort_by: average_plddt
+  direction: desc
+  top_n: 1

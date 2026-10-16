@@ -1,0 +1,121 @@
+# ============================================================
+# Iterative design campaign — local backend, Boltz-2 predictor.
+#
+# One machine with GPUs attached: generations run as a foreground loop in a
+# single process rather than as chained SLURM jobs. Launch with
+#
+#     python -m pipeline.orchestrate init config.yaml --submit
+#
+# This example also shows the multi-prediction-per-design workflow: each
+# LASErMPNN sequence is folded against four ligand variants, and selection
+# prefers sequences that bind the agonists much better than the antagonists.
+# For a single-prediction campaign, drop prediction.variants and set
+# prediction.ligands directly.
+#
+# The backend and the predictor are independent — this same campaign runs
+# under SLURM by swapping the runtime block, and under ESMFold2 by setting
+# runtime.predictor and runtime.containers.esmfold2.
+# ============================================================
+
+campaign:
+  name: ligand_selectivity
+  max_generations: 20
+  designs_per_generation: 100
+  winners_per_generation: 1
+  starting_pdb: templates/starting.pdb   # EDIT
+
+runtime:
+  backend: local
+  predictor: boltz
+
+  containers:
+    # EDIT — the image holding LASErMPNN. Boltz is assumed to live in the
+    # same image; if yours is separate, add `boltz: /path/to/boltz.sif`.
+    mpnn: /path/to/mpnn.sif
+
+  local:
+    max_wall_hours: 24       # stop cleanly after this long; re-run to resume
+    auto_shutdown: false     # power the machine off when finished
+
+mpnn:
+  designable_residues: "B89-B96 C50-C66"    # EDIT
+  disabled_residues: "C"
+  sequence_temp: 1.0
+  first_shell_sequence_temp: null
+  fix_beta: true
+  weights: null
+  extra_args: []
+  # mpnn_python: /opt/venv/bin/python   # only if LASErMPNN is in a venv
+
+prediction:
+  chains_to_predict: [A, B, C]
+  msa: empty
+  extra_args: []
+
+  # Diffusion sampling: each design is predicted this many times and metrics
+  # are averaged over the samples. Set both to the same value to fill the GPU.
+  diffusion_samples: 3
+  max_parallel_samples: 3
+
+  # cache: /opt/boltz_cache
+  #   Boltz's weight/CCD cache INSIDE the image. Uncomment when the machine
+  #   has no internet and Apptainer's automatic $HOME bind shadows the cache
+  #   the image ships with — Boltz then tries, and fails, to download on
+  #   first use. Find the real path with:
+  #     apptainer exec mpnn.sif find / -maxdepth 4 \
+  #         \( -name ".boltz" -o -name "ccd.pkl" \) 2>/dev/null
+
+  # Variants: each entry triggers a separate prediction per design.
+  # Per-variant ligands / msa override the top-level prediction.ligands /
+  # prediction.msa. Names must not contain '__'.
+  variants:
+    - name: agonist1
+      ligands: [{id: D, ccd: ADN}]
+    - name: agonist2
+      ligands: [{id: D, ccd: GTP}]
+    - name: antagonist1
+      ligands: [{id: D, smiles: "CC(=O)Oc1ccccc1C(=O)O"}]
+    - name: antagonist2
+      ligands: [{id: D, smiles: "CCO"}]
+
+metrics:
+  # per_variant: true -> computed against EVERY variant.
+  # Ledger gets columns iptm__agonist1, iptm__agonist2, etc.
+  - {name: iptm, source: confidence_json, key: iptm, per_variant: true}
+  - {name: ptm,  source: confidence_json, key: ptm,  per_variant: true}
+
+  # No per_variant -> computed against ONE variant. The 'variant:' field
+  # picks which; if omitted, the first variant is used.
+  - name: protein_ca_rmsd
+    source: alignment_rmsd
+    variant: agonist1
+    align_on:   {chain: A, atom_names: [CA]}
+    measure_on: {chain: A, atom_names: [CA]}
+
+  - name: ligand_displacement
+    source: postalign_atom_rmsd
+    variant: agonist1
+    align_on:   {selector: protein, atom_names: [CA]}
+    measure_on: {resname: ADN, exclude_elements: [H]}
+    matching: by_atom_name
+
+  # Derived metric: a guarded expression over already-computed columns.
+  # Allowed: arithmetic, min/max/abs/sum/sqrt/log/exp, comparisons.
+  # Forbidden: attribute access, function definitions, imports, anything else.
+  - name: selectivity
+    source: derived
+    expression: "(iptm__agonist1 + iptm__agonist2) / 2 - (iptm__antagonist1 + iptm__antagonist2) / 2"
+
+filter:
+  # EDIT — illustrative, not calibrated. Run one generation and set these
+  # from the observed distributions in gen00/metrics.csv.
+  - {metric: iptm__agonist1,      op: ">", value: 0.7}
+  - {metric: iptm__agonist2,      op: ">", value: 0.7}
+  - {metric: protein_ca_rmsd,     op: "<", value: 2.0}
+  - {metric: ligand_displacement, op: "<", value: 6.0}
+  - {metric: selectivity,         op: ">", value: 0.1}
+
+select:
+  sort_by: selectivity
+  direction: desc
+  top_n: 1

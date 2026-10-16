@@ -1,0 +1,122 @@
+# ============================================================
+# Fixed-sequence partner chains that vary per variant.
+#
+# Scenario: design chain A, then fold it against each of several
+# partner proteins given as literal sequences — e.g. the same binding
+# target in human vs mouse vs rat — plus an apo control with no
+# partner at all. Selection then favours designs that bind the human
+# ortholog without binding the others.
+#
+# The partner chains are NOT in the starting PDB and are not designed.
+# `prediction.extra_sequences` supplies them literally, and because it
+# is variant-overlayable, each variant can name a different sequence.
+#
+# Contrast with the two things it is NOT:
+#   prediction.sequences    overlays modifications/cyclic onto chains
+#                           whose sequence is read FROM the PDB; it
+#                           cannot set a sequence.
+#   prediction.ligands      small molecules (CCD code / SMILES), not
+#                           protein chains.
+#
+# If the partner already exists as a chain in your starting PDB, do not
+# use extra_sequences — leave it in chains_to_predict and add its chain
+# to mpnn.disabled_residues so it is folded but never redesigned.
+# ============================================================
+
+campaign:
+  name: ortholog_panel
+  max_generations: 10
+  designs_per_generation: 10
+  winners_per_generation: 1
+  starting_pdb: templates/starting.pdb   # EDIT
+
+runtime:
+  backend: slurm
+  predictor: esmfold2
+  containers:
+    mpnn:     /path/to/containers/mpnn.sif        # EDIT
+    esmfold2: /path/to/containers/esmfold2.sif    # EDIT
+  slurm:
+    partition: gpu
+    gres: gpu:1                 # EDIT — confirm against: sinfo -o "%P %G"
+    cpus_per_task: 8
+    mem: 96G
+    time: "4:00:00"
+
+mpnn:
+  designable_residues: "A1-A120"    # EDIT — only chain A is designed
+  sequence_temp: 1.0
+  fix_beta: true
+
+prediction:
+  # Only A comes from the design PDB. Chain B is supplied literally below
+  # and must NOT be listed here.
+  chains_to_predict: [A]
+  msa: empty        # ESMFold2 runs single-sequence
+
+  # ── Base partner ────────────────────────────────────────────────────
+  # The default for any variant that does not override it. One entry per
+  # literal chain: {id, sequence}, with optional modifications/cyclic.
+  # Sequences are uppercase one-letter codes; X is allowed for unknown.
+  extra_sequences:
+    - id: B                                    # EDIT
+      sequence: MKVLAAGIVLLYRGQTDSEWKAHNPLVER
+
+  # ── Variants ────────────────────────────────────────────────────────
+  # CHAIN ORDER MATTERS for positional metric keys. Entries are emitted
+  # as: chains_to_predict (in order), then extra_sequences (in order),
+  # then ligands. So for the ortholog variants below, index 0 = A and
+  # index 1 = B, making chain_pair_iptm.0.1 the A<->B interface. The apo
+  # variant has only index 0, so no chain_pair_iptm exists there at all.
+  variants:
+    # Inherits the base partner above.
+    - name: human
+
+    # Replaces it. Variant extra_sequences replace the base list
+    # entirely — they do not merge entry by entry.
+    - name: mouse
+      extra_sequences:
+        - id: B                                # EDIT
+          sequence: MKVLGGIVVLLYKGQSDAEWKSHNPLVEK
+
+    - name: rat
+      extra_sequences:
+        - id: B                                # EDIT
+          sequence: MKVLGGIVVLLYKGQSDAEWKAHNPLIEK
+
+    # An explicit empty list drops the partner for this variant — the
+    # apo control, chain A alone.
+    - name: apo
+      extra_sequences: []
+
+metrics:
+  - {name: plddt_mean, source: confidence_json, key: plddt_mean, per_variant: true}
+  - {name: ptm,        source: confidence_json, key: ptm,        per_variant: true}
+
+  # Per-chain pTM for the designed chain, valid in every variant
+  # including apo (where whole-complex iPTM is undefined).
+  - {name: chain_a_ptm, source: confidence_json, key: chain_ptm.0, per_variant: true}
+
+  # A<->B interface confidence, one metric per ortholog. Declared only on
+  # the variants that HAVE a chain B — never on apo.
+  - {name: iface_human, source: confidence_json, key: chain_pair_iptm.0.1, variant: human}
+  - {name: iface_mouse, source: confidence_json, key: chain_pair_iptm.0.1, variant: mouse}
+  - {name: iface_rat,   source: confidence_json, key: chain_pair_iptm.0.1, variant: rat}
+
+  # Selectivity: how much better the human interface scores than the best
+  # of the two off-targets.
+  - name: human_selectivity
+    source: derived
+    expression: "iface_human - max(iface_mouse, iface_rat)"
+
+filter:
+  # EDIT — illustrative, not calibrated. Run one generation, look at the
+  # metrics.csv distributions, then set these from real data.
+  - {metric: iface_human,      op: ">", value: 0.3}
+  - {metric: human_selectivity, op: ">", value: 0.05}
+  - {metric: chain_a_ptm__apo, op: ">", value: 0.7}
+
+select:
+  sort_by: human_selectivity
+  direction: desc
+  top_n: 1

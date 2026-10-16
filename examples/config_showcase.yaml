@@ -1,0 +1,466 @@
+# =============================================================================
+# config_showcase.yaml — every feature of the pipeline in one campaign.
+#
+# This is the reference config: it exercises the full configurable surface
+# rather than the minimum needed to run. Read it to learn what is available;
+# copy config_slurm_esmfold2.yaml or config_local_boltz.yaml to actually
+# start something.
+#
+# WHAT THIS CAMPAIGN DOES
+# -----------------------
+# Design a binder (chain A) against a target that is present in the starting
+# PDB (chain T), then fold every design five different ways:
+#
+#   holo_target     the designed binder + the target + its cofactor ligand
+#   holo_ortholog   the same binder against a DIFFERENT target sequence,
+#                   supplied literally — tests cross-species selectivity
+#   decoy_ligand    the same complex with a decoy ligand in the pocket —
+#                   tests ligand discrimination
+#   apo_binder      the binder alone — tests whether it folds on its own
+#   phospho         the binder with a phosphoserine installed at position 24
+#
+# Selection then favours designs that fold well alone, bind the intended
+# target with its cofactor, and do NOT bind the ortholog or the decoy.
+#
+# Those five variants between them vary the two things that can vary across
+# predictions of one design: the PROTEIN SEQUENCE folded alongside the design
+# (extra_sequences, and modifications on the designed chain itself) and the
+# LIGANDS in the complex.
+#
+# RUNNING IT
+# ----------
+# As written this targets SLURM + ESMFold2. To run the same campaign on one
+# GPU machine, change runtime.backend to `local` and fill in runtime.local;
+# to run it under Boltz-2, change runtime.predictor to `boltz`. The two axes
+# are independent — all four combinations work, and nothing outside the
+# runtime block needs to change, with one exception noted at
+# `prediction.constraints` below.
+#
+# Every line marked EDIT needs a real value before this will run.
+# =============================================================================
+
+campaign:
+  name: showcase
+  # root: /path/to/campaigns/showcase   # optional; where the campaign lives
+  #   on disk. Defaults to the directory holding this config, which is the
+  #   usual arrangement: copy this file into an empty directory as
+  #   config.yaml and the campaign materialises around it.
+  max_generations: 10          # stop after this many rounds
+  designs_per_generation: 48   # LASErMPNN sequences per round, split across seeds
+  winners_per_generation: 2    # top-N carried forward as next round's seeds
+  starting_pdb: templates/starting.pdb   # EDIT — relative to this config
+
+# -----------------------------------------------------------------------------
+# runtime — where this runs and what folds the designs
+# -----------------------------------------------------------------------------
+runtime:
+  # local — one machine with GPUs; generations run as a foreground loop.
+  # slurm — one SLURM job per generation, each submitting the next.
+  backend: slurm
+
+  # boltz — Boltz-2, consuming Boltz YAML.
+  # esmfold2 — ESMFold2, consuming AF3-format JSON.
+  # Independent of the backend: either predictor runs under either one.
+  predictor: esmfold2
+
+  # Container images, by role. Named once here, whatever the backend.
+  containers:
+    mpnn:     /path/to/containers/mpnn.sif        # EDIT — LASErMPNN
+    esmfold2: /path/to/containers/esmfold2.sif    # EDIT — required for
+                                                  #   predictor: esmfold2
+    # boltz: /path/to/containers/boltz.sif
+    #   Optional. Omitted, Boltz runs from the mpnn image, which is right
+    #   when one image ships both. Set it when they are separate images.
+
+  # Only read under backend: slurm.
+  slurm:
+    partition: gpu                  # EDIT
+    gres: gpu:1                     # EDIT — confirm against: sinfo -o "%P %G"
+                                    #   An unmatched gres string leaves the job
+                                    #   pending indefinitely, with no error.
+    cpus_per_task: 8
+    mem: 96G
+    time: "8:00:00"                 # per generation, not per campaign
+    # account: your_allocation      # only if your site requires one
+
+  # Only read under backend: local.
+  local:
+    max_wall_hours: 24              # stop cleanly after this long; resume by
+                                    #   re-running the same command
+    auto_shutdown: false            # power the machine off when finished —
+                                    #   for metered cloud instances
+
+# -----------------------------------------------------------------------------
+# mpnn — LASErMPNN sequence design
+# -----------------------------------------------------------------------------
+mpnn:
+  # Which positions LASErMPNN is allowed to change. Everything else is held
+  # fixed. Tokens are <chain><resnum>, optionally as inclusive ranges:
+  #   "A1-A96"      residues 1 through 96 of chain A
+  #   "A1-96"       same thing, chain omitted on the upper bound
+  #   "A12 A15 A19" individual positions
+  designable_residues: "A1-A96"     # EDIT — only the binder is designed
+
+  # Residue types LASErMPNN may never choose, as a single string of
+  # one-letter codes. "C" avoids unpaired cysteines; "CM" also excludes
+  # methionine.
+  disabled_residues: "C"
+
+  # Sampling temperature. Lower is more conservative and more repetitive;
+  # higher explores more but produces more junk. 0.1–1.0 is the usual range.
+  sequence_temp: 0.5
+
+  # Separate, usually lower, temperature for residues lining the ligand
+  # pocket — keeps first-shell chemistry conservative while the rest of the
+  # protein explores. null means "use sequence_temp everywhere".
+  first_shell_sequence_temp: 0.2
+
+  # Pass the B-factor column through as the designable mask. Leave true;
+  # it is how the pipeline communicates designable_residues to LASErMPNN.
+  fix_beta: true
+
+  # Model weights INSIDE the image. null uses whatever the image bakes in,
+  # which is usually right. Set a path if that default does not resolve.
+  weights: null
+
+  # Where the interpreter lives inside the mpnn image. The default is
+  # "python" (on the image's PATH); images that install LASErMPNN into a
+  # virtual environment need the venv interpreter named explicitly. Find it:
+  #   apptainer exec mpnn.sif find / -name python -path '*/.venv/*'
+  # mpnn_python: /opt/venv/bin/python
+  # mpnn_module: LASErMPNN.run_batch_inference   # default
+
+  # Extra CLI flags appended verbatim to the LASErMPNN invocation.
+  extra_args: []
+
+# -----------------------------------------------------------------------------
+# prediction — what gets folded
+#
+# This block drives BOTH input builders. Under predictor: esmfold2 it becomes
+# AF3-format JSON; under predictor: boltz, Boltz YAML. The same keys mean the
+# same things either way, except where noted.
+# -----------------------------------------------------------------------------
+prediction:
+  # Chains whose sequence is READ FROM THE DESIGN PDB, re-read every
+  # generation. The designed chain goes here. So does any partner that is
+  # already a chain in the starting structure — add that chain to
+  # mpnn.disabled_residues' positions by leaving it out of
+  # designable_residues, so it is folded but never redesigned.
+  chains_to_predict: [A, T]       # A = binder (designed), T = target (fixed)
+
+  # Multiple sequence alignment. "empty" folds single-sequence, which is what
+  # ESMFold2 always does and what a de novo design usually wants. Boltz also
+  # accepts a path to an .a3m/.csv per chain:
+  #   msa:
+  #     A: empty
+  #     T: /path/to/target.a3m
+  msa: empty
+
+  # Per-chain overlays on PDB-DERIVED chains. This CANNOT set a sequence —
+  # it only attaches modifications and cyclisation to a chain whose sequence
+  # comes from the design PDB. To fold a literal sequence that is not in the
+  # PDB, use extra_sequences below.
+  # sequences:
+  #   A:
+  #     cyclic: false
+  #     modifications:
+  #       - {position: 24, ccd: SEP}
+
+  # Diffusion sampling (Boltz). Each design is predicted this many times and
+  # metrics are averaged over the samples. Costs linearly; 1 is fine while
+  # calibrating. max_parallel_samples must be <= diffusion_samples.
+  diffusion_samples: 3
+  max_parallel_samples: 3
+  num_workers: 4
+
+  # Boltz weight/CCD cache INSIDE the image. Set this when compute nodes have
+  # no internet and the host $HOME bind shadows the image's own cache:
+  # cache: /opt/boltz_cache
+
+  # Disable the cuequivariance triangle-attention kernels. Default true,
+  # which is right on pre-Blackwell GPUs. Set false on SM100+ hardware.
+  # no_kernels: true
+
+  extra_args: []
+
+  # ── Base ligands ──────────────────────────────────────────────────────
+  # The default for any variant that does not override the list. Each entry
+  # needs an id and exactly one of ccd (a PDB chemical-component code) or
+  # smiles.
+  ligands:
+    - {id: L, ccd: ATP}           # EDIT — the intended cofactor
+
+  # ── Base partner chain ────────────────────────────────────────────────
+  # Literal protein chains NOT present in the design PDB. Sequence comes
+  # straight from this file. Uppercase one-letter codes only (X allowed for
+  # unknown); lowercase or three-letter input is rejected at config load
+  # rather than folded as garbage.
+  #
+  # Chain T above is in the PDB, so it is NOT here. This is the ortholog
+  # used by one variant below, declared as a base so that variant can
+  # inherit it — an alternative arrangement would be to declare it only on
+  # the variant that uses it.
+  # extra_sequences: []
+
+  # ── Variants ──────────────────────────────────────────────────────────
+  # Each variant is a separate prediction of EVERY design. Five variants and
+  # 48 designs means 240 structure predictions per generation — the main cost
+  # lever in the whole config.
+  #
+  # A variant is a partial overlay on the blocks above. List-typed fields
+  # (ligands, extra_sequences, constraints, templates, properties) REPLACE
+  # the base list entirely when present — they never merge entry by entry.
+  # An explicit empty list drops the base. The sequences dict merges per
+  # chain instead: chains the variant does not mention keep their base
+  # overlays.
+  #
+  # CHAIN ORDER IS A CONTRACT. Entries are emitted as chains_to_predict (in
+  # order), then extra_sequences (in order), then ligands. Positional metric
+  # keys address that order: here index 0 = A, 1 = T, 2 = L, so
+  # chain_pair_iptm.0.1 is the binder/target interface and
+  # chain_pair_iptm.0.2 is binder/ligand. Adding a literal chain shifts every
+  # ligand index after it, and a stale positional key keeps resolving — just
+  # to a different pair. Re-check them whenever you add a chain.
+  #
+  # Variant names must not contain '__' (reserved as the metric/variant
+  # column separator in the ledger).
+  variants:
+
+    # 1. The intended complex: binder + target + cofactor. Inherits
+    #    everything from the base blocks above.
+    - name: holo_target
+
+    # 2. Same binder, same cofactor, DIFFERENT target — supplied literally
+    #    as chain O rather than read from the PDB. This is how one design
+    #    gets folded against several fixed partners.
+    #
+    #    Note the chain-order consequence: this variant's entries are
+    #    A (0), T (1), O (2), L (3), so the ligand is at index 3 here and
+    #    index 2 everywhere else. Metrics that address the ligand
+    #    positionally must therefore be declared per variant, which is why
+    #    binder_ligand_iface below names its variant explicitly.
+    - name: holo_ortholog
+      extra_sequences:
+        - id: O                   # EDIT — the off-target ortholog
+          sequence: MKVLGGIVVLLYKGQSDAEWKSHNPLVEKGTDLAWQSRPIYEAVNDKLHGP
+
+    # 3. Same complex, wrong ligand. Replaces the base ligand list entirely.
+    - name: decoy_ligand
+      ligands:
+        - {id: L, smiles: "CC(=O)Oc1ccccc1C(=O)O"}   # EDIT — a decoy
+
+    # 4. The binder alone: no target, no ligand. Empty lists drop both.
+    #    Note that chains_to_predict is NOT overlayable, so chain T is still
+    #    folded here; to fold the binder truly alone, give the target as an
+    #    extra_sequences entry rather than a PDB chain, and drop it here.
+    - name: apo_binder
+      ligands: []
+
+    # 5. The intended complex with a post-translational modification on the
+    #    designed chain. Positions are 1-based within the chain; the code is
+    #    a PDB chemical-component ID (SEP = phosphoserine, TPO =
+    #    phosphothreonine, PTR = phosphotyrosine).
+    - name: phospho
+      sequences:
+        A:
+          modifications:
+            - {position: 24, ccd: SEP}   # EDIT
+
+  # ── Boltz-only blocks ─────────────────────────────────────────────────
+  # constraints, templates and properties have no equivalent in the AF3
+  # dialect ESMFold2 consumes, and af3_builder.py RAISES rather than
+  # silently dropping them — a config that asks for a covalent bond should
+  # not quietly lose it because the predictor changed. Uncomment these only
+  # under predictor: boltz.
+  #
+  # constraints:
+  #   - bond:                       # covalent link, [chain, resnum, atom]
+  #       atom1: [A, 24, OG]
+  #       atom2: [L, 1, PG]
+  #   - pocket:                     # keep a binder near named residues
+  #       binder: L
+  #       contacts: [[T, 55], [T, 59], [T, 103]]
+  #       max_distance: 6.0         # 4.0–20.0 Å
+  #   - contact:                    # hold two tokens together
+  #       token1: [A, 24]
+  #       token2: [T, 59]
+  #       max_distance: 8.0
+  #
+  # templates:                      # bias toward a known binding mode
+  #   - cif: /path/to/reference.cif
+  #     chain_id: [T]
+  #     # force: true
+  #     # threshold: 2.0            # required when force: true
+  #
+  # properties:
+  #   - affinity:
+  #       binder: L                 # adds affinity_* fields to the
+  #                                 #   confidence JSON
+
+# -----------------------------------------------------------------------------
+# esmfold2 — inference settings, read only under predictor: esmfold2
+# -----------------------------------------------------------------------------
+esmfold2:
+  num_diffusion_samples: 3   # structures per input; metrics average over them
+  num_loops: 20              # recycling passes — accuracy scales with this
+  num_sampling_steps: 100    # diffusion steps — and with this
+  seed: 0
+  full_metrics: true         # also write per-token pLDDT/PAE/distogram logits
+                             #   to *_full_metrics.pkl per sample
+  esmc_precision: bf16
+  # model: ESMFold2          # pin the checkpoint explicitly
+  extra_args: []
+
+# -----------------------------------------------------------------------------
+# metrics — what gets measured on every prediction
+#
+# Every metric becomes one or more columns in metrics.csv and ledger.csv.
+#   per_variant: true   -> one column per variant, named <metric>__<variant>
+#   variant: <name>     -> a single column, computed against that variant
+#   neither             -> a single column, computed against the FIRST variant
+#
+# A metric that fails on a given design records NaN and a note in the row
+# rather than killing the generation, and a NaN never passes a filter.
+# -----------------------------------------------------------------------------
+metrics:
+
+  # ── Source: confidence_json ─────────────────────────────────────────────
+  # Any field from the predictor's confidence JSON, addressed by dot-path.
+  # Integer path components index into lists. Both predictors expose
+  # plddt_mean/ptm/iptm; array fields are indexed by the chain order above.
+  - {name: plddt,  source: confidence_json, key: plddt_mean, per_variant: true}
+  - {name: ptm,    source: confidence_json, key: ptm,        per_variant: true}
+
+  # Per-chain pTM for the designed chain. Valid in EVERY variant, including
+  # ones with no interface — unlike iptm, see the note below.
+  - {name: binder_ptm, source: confidence_json, key: chain_ptm.0, per_variant: true}
+
+  # Whole-complex iPTM. Declared only on the variants that HAVE an
+  # interface. iPTM is computed from inter-chain predicted aligned error, so
+  # it is undefined for a single-chain prediction: filtering on
+  # iptm__<apo variant> can never pass. This is the single most common way
+  # to make a campaign that silently selects nothing.
+  - {name: iptm_target,   source: confidence_json, key: iptm, variant: holo_target}
+  - {name: iptm_ortholog, source: confidence_json, key: iptm, variant: holo_ortholog}
+
+  # Pairwise interface confidence — narrower and harder than whole-complex
+  # iPTM, and the right score for "does the binder touch the target".
+  # Index 0 = A, 1 = T in this variant.
+  - {name: binder_target_iface, source: confidence_json, key: chain_pair_iptm.0.1, variant: holo_target}
+
+  # Binder/ligand interface. Index 2 = L in holo_target, but 3 in
+  # holo_ortholog — see the chain-order note on that variant.
+  - {name: binder_ligand_iface, source: confidence_json, key: chain_pair_iptm.0.2, variant: holo_target}
+
+  # ── Source: alignment_rmsd ──────────────────────────────────────────────
+  # Superpose the prediction onto the seed using align_on, then report RMSD
+  # over measure_on. The FIRST metric of this kind also determines which
+  # prediction is aligned and written to aligned/<design_id>.pdb to seed the
+  # next generation.
+  - name: backbone_rmsd
+    source: alignment_rmsd
+    variant: holo_target
+    align_on:   {chain: T, atom_names: [CA]}   # align on the fixed target
+    measure_on: {chain: A, atom_names: [CA]}   # measure the binder's drift
+
+  # ── Source: postalign_atom_rmsd ─────────────────────────────────────────
+  # Align on one atom set, then measure the displacement of another — how far
+  # the ligand moved once the protein is superposed. matching controls how
+  # prediction and seed atoms are paired:
+  #   by_atom_name (default) — pair by (chain, resnum, atom name)
+  #   by_centroid            — distance between the two centroids
+  #   by_order               — pair by file order
+  - name: ligand_displacement
+    source: postalign_atom_rmsd
+    variant: holo_target
+    align_on:   {selector: protein, atom_names: [CA]}
+    measure_on: {resname: ATP, exclude_elements: [H]}   # EDIT to your ligand
+    matching: by_atom_name
+
+  # ── Source: atom_pair_distance ──────────────────────────────────────────
+  # Distance between two single atoms in the prediction. Each selection must
+  # resolve to exactly one atom or the metric errors.
+  - name: catalytic_distance
+    source: atom_pair_distance
+    variant: holo_target
+    atom_a: {chain: A, resnum: 24, name: OG}
+    atom_b: {chain: L, name: PG}
+
+  # resolve_from_template: instead of hard-coding a residue number, find the
+  # residue by the coordinates of one of its atoms in the STARTING PDB. The
+  # lookup runs once at init and the resolved number is frozen into
+  # state.json, so it stays stable across generations even as numbering
+  # shifts. Use this wherever you would otherwise hard-code an index —
+  # a stale index does not error, it silently measures the wrong atom.
+  #
+  # - name: anchor_distance
+  #   source: atom_pair_distance
+  #   variant: holo_target
+  #   atom_a:
+  #     chain: T
+  #     resolve_from_template: {coords: [12.345, 6.789, 10.111], element: O, tol: 0.001}
+  #     name: OH
+  #   atom_b: {chain: L, name: PG}
+
+  # ── Source: centroid_distance ───────────────────────────────────────────
+  # Distance between the centroids of two atom groups — a coarse
+  # "is it still in the pocket" measure.
+  - name: pocket_occupancy
+    source: centroid_distance
+    variant: holo_target
+    group_a: {chain: L, exclude_elements: [H]}
+    group_b: {chain: T, resnum: "55-59", atom_names: [CA]}
+
+  # ── Source: derived ─────────────────────────────────────────────────────
+  # A guarded arithmetic expression over columns computed above. Allowed:
+  # arithmetic, comparisons, and min/max/abs/sum/sqrt/log/exp. Anything else
+  # — attribute access, imports, calls to anything not in that list — is
+  # rejected. Any NaN input makes the result NaN.
+  - name: fold_quality
+    source: derived
+    expression: "(plddt__holo_target + plddt__apo_binder) / 2"
+
+  # Prefer the intended target over the ortholog.
+  - name: species_selectivity
+    source: derived
+    expression: "iptm_target - iptm_ortholog"
+
+  # Prefer the real cofactor over the decoy.
+  - name: ligand_selectivity
+    source: derived
+    expression: "plddt__holo_target - plddt__decoy_ligand"
+
+  # One composite score to rank on. Weighted sums like this are a blunt
+  # instrument — calibrate the weights against a real generation's spread
+  # before trusting them.
+  - name: composite
+    source: derived
+    expression: "fold_quality + 0.5 * species_selectivity + 0.5 * ligand_selectivity"
+
+# -----------------------------------------------------------------------------
+# filter — hard pass/fail gates, ANDed together
+#
+# THESE THRESHOLDS ARE ILLUSTRATIVE, NOT CALIBRATED. Run one generation with
+# an empty filter, look at the distributions in gen00/metrics.csv, then set
+# them from real numbers. Thresholds copied from an example are the usual
+# reason a campaign selects nothing (or everything).
+#
+# A generation where nothing passes is not fatal: the seeds carry forward
+# unchanged and the round is marked as a fallback in state.json's history.
+# -----------------------------------------------------------------------------
+filter:
+  - {metric: binder_ptm__apo_binder,  op: ">", value: 0.70}   # folds alone
+  - {metric: plddt__holo_target,      op: ">", value: 0.70}   # confident complex
+  - {metric: binder_target_iface,     op: ">", value: 0.30}   # touches the target
+  - {metric: backbone_rmsd,           op: "<", value: 3.0}    # stayed put
+  - {metric: ligand_displacement,     op: "<", value: 5.0}    # ligand stayed put
+  - {metric: species_selectivity,     op: ">", value: 0.05}   # beats the ortholog
+
+# -----------------------------------------------------------------------------
+# select — how survivors are ranked, and which become next round's seeds
+# -----------------------------------------------------------------------------
+select:
+  sort_by: composite            # any metric or derived column above
+  direction: desc               # desc = higher is better; asc = lower is better
+  top_n: 2                      # how many to mark; campaign.winners_per_generation
+                                #   decides how many actually seed the next round

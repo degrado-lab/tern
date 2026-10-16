@@ -1,0 +1,104 @@
+Bootstrap: docker
+From: python:3.11-slim-bookworm
+
+# ---------------------------------------------------------------------------
+# designpipe.sif — CPU-only orchestrator for the iterative design pipeline.
+#
+# Runs alongside the GPU containers, never nested inside them:
+#     designpipe.sif   this image — orchestration, scoring, selection (CPU)
+#     mpnn.sif         LASErMPNN sequence design (GPU)
+#     esmfold2.sif     ESMFold2 structure prediction (GPU), only when
+#                      runtime.predictor is "esmfold2"
+#
+# The GPU images are named in config.yaml under runtime.containers; this
+# image never needs to know their paths.
+#
+# A stock cluster Apptainer install cannot run one container from inside
+# another, which is why the orchestrator is a separate image invoked as a
+# sibling rather than a wrapper. See slurm/gen_job.sh.
+#
+# BUILD — run from the REPOSITORY ROOT, not from this directory:
+#
+#     apptainer build --fakeroot designpipe.sif container/designpipe.def
+#
+# The %files paths below are relative to your working directory at build
+# time, so building from the repo root picks up setup.py and pipeline/
+# with no renaming or restructuring. %post checks this explicitly rather
+# than shipping a silently-broken image if it goes wrong.
+# ---------------------------------------------------------------------------
+
+%files
+    setup.py    /opt/designpipe/setup.py
+    pipeline    /opt/designpipe/pipeline
+
+%post
+    set -eux
+
+    if [ ! -f /opt/designpipe/setup.py ] || [ ! -d /opt/designpipe/pipeline ]; then
+        echo "FATAL: source tree not copied as expected." >&2
+        echo "Build from the repository root:" >&2
+        echo "    apptainer build --fakeroot designpipe.sif container/designpipe.def" >&2
+        echo "What arrived in /opt/designpipe:" >&2
+        find /opt/designpipe -maxdepth 2 >&2 || true
+        exit 1
+    fi
+
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates procps
+    rm -rf /var/lib/apt/lists/*
+
+    python -m pip install --no-cache-dir --upgrade pip
+
+    # Pin majors so a rebuild months from now doesn't silently change
+    # pandas/numpy semantics under the scoring code.
+    python -m pip install --no-cache-dir \
+        "numpy>=1.24,<3" \
+        "pandas>=2.0,<3" \
+        "pyyaml>=6.0,<7" \
+        "biopython>=1.81,<2" \
+        "pytest>=8.0"
+
+    python -m pip install --no-cache-dir --no-deps /opt/designpipe
+
+    # Fail the build rather than ship a broken image.
+    python -c "from pipeline import config, score, runners, af3_builder, yaml_builder; print('pipeline imports OK')"
+    python -c "import Bio, numpy, pandas, yaml; print('deps OK')"
+    python -m pipeline.phase --help > /dev/null && echo "phase CLI OK"
+
+    mkdir -p /campaign
+
+%environment
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
+    # Critical on HPC: without this, ~/.local/lib/python3.11/site-packages
+    # on the host leaks in and can shadow the container's numpy/pandas.
+    export PYTHONNOUSERSITE=1
+    export PYTHONDONTWRITEBYTECODE=1
+    export MPLCONFIGDIR=/tmp
+
+%runscript
+    exec python -m pipeline.orchestrate "$@"
+
+%test
+    python -c "from pipeline import config, score, runners, af3_builder"
+    python -c "import Bio, numpy, pandas, yaml"
+
+%labels
+    Name        designpipe
+    Version     1.0.0
+    Pipeline    designpipe 1.0.0 "Tern"
+    Companions  mpnn.sif, esmfold2.sif
+
+%help
+    Orchestrator for the iterative protein design pipeline.
+    CPU only — GPU work runs in the sequence-design image (LASErMPNN) and
+    the structure-prediction image, both named in config.yaml under
+    runtime.containers and invoked as sibling containers from
+    slurm/gen_job.sh.
+
+      apptainer exec designpipe.sif python -m pipeline.orchestrate status <campaign>
+      apptainer exec designpipe.sif python -m pipeline.phase score-advance <campaign>
+
+    Develop against a working copy without rebuilding:
+      apptainer exec --bind /path/to/repo:/src --env PYTHONPATH=/src \
+          designpipe.sif python -m pipeline.phase prep-design <campaign>
