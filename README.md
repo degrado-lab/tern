@@ -1,6 +1,6 @@
 # Templating Enabled by Repeated application of neural Networks (TERN) 
 
-Like a migratory tern that seasonally migrates between habitats for foraging and 
+Like a migratory tern that seasonally alternates between habitats for foraging and 
 breeding, a little protein can traverse great distances by moving iteratively through 
 sequence and structure space. This iterative protein optimization workflow passes 
 between MPNN-sequence design and parallel all atom structure to jointly optimize
@@ -19,13 +19,13 @@ seed backbone → LASErMPNN (N sequences) → structure prediction (per variant)
               → metrics → filter → select winner → next seed
 ```
 
-Everything that distinguishes one campaign from another — which positions are
-designable, what gets folded alongside the design, what counts as a good
-result — lives in a single YAML file. The code does not change between
-projects.
+Campaign configurations are stored in YAML files.
+This package was inspired by iterative optimization strategies, both as classically implemented in 
+Rosetta and as developed for ligand binding by NISE (https://github.com/polizzilab/NISE), but it
+seeks to generalize across structure predictors and to accept multiple protein chains and parameters. 
 
 **Two structure predictors:** ESMFold2 or Boltz-2.
-**Two execution backends:** a SLURM cluster, or one machine with GPUs.
+**Two execution backends:** a SLURM cluster, or one machine with GPUs (for temporary cloud compute).
 
 The two are independent; all four combinations are supported and are selected
 by two lines of config.
