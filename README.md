@@ -9,9 +9,13 @@ that adopt multiple states, or proteins incorporating noncanonical amino acids.
 This workflow was specifically intended for the  optimization of proteins that bind
 or interact with other proteins or ligands.
 
-The iterative protein design loop is config-driven. **LASErMPNN** designs sequences
+<div align="center">
+  <img src="docs/tern.PNG" alt="the titular tern" width="400">
+</div>
+
+[**LASErMPNN**](https://github.com/polizzilab/LASErMPNN) designs sequences
 onto a backbone, a structure predictor folds them, configurable metrics filter
-and rank the results, and the top design's structure becomes the next
+and rank the results, and the top designs' structures becomes the next
 generation's starting point.
 
 ```
@@ -20,15 +24,14 @@ seed backbone → LASErMPNN (N sequences) → structure prediction (per variant)
 ```
 
 Campaign configurations are stored in YAML files.
+
 This package was inspired by iterative optimization strategies, both as classically implemented in 
 Rosetta and as developed for ligand binding by NISE (https://github.com/polizzilab/NISE), but it
 seeks to generalize across structure predictors and to accept multiple protein chains and parameters. 
 
-**Two structure predictors:** ESMFold2 or Boltz-2.
-**Two execution backends:** a SLURM cluster, or one machine with GPUs (for temporary cloud compute).
-
-The two are independent; all four combinations are supported and are selected
-by two lines of config.
+The workflow is currently configured to use as structure predictors, ESMFold2 or Boltz-2, and as backends, 
+a cluster with a slurm scheduler or one machine with GPUs (for local or temporary cloud compute). Perhaps this too 
+shall be iteratively expanded and improved.
 
 ---
 
@@ -52,8 +55,6 @@ by two lines of config.
 - [Operating a campaign](#operating-a-campaign)
 - [Calibration](#calibration)
 - [Troubleshooting](#troubleshooting)
-- [Extending the pipeline](#extending-the-pipeline)
-- [Tests](#tests)
 - [License and attribution](#license-and-attribution)
 
 ---
@@ -107,14 +108,13 @@ pip install -e .
 
 ### Containers
 
-Three images, run as **siblings** — never nested, since a stock cluster
-Apptainer install cannot run one container from inside another.
+Three images, run as **siblings** rather than nested.
 
 | Role | Contents | Where it comes from |
 |---|---|---|
 | `designpipe.sif` | This package: orchestration, scoring, selection (CPU only) | `container/designpipe.def` |
-| mpnn image | LASErMPNN (GPU) | [NISE-apptainer](https://huggingface.co/benf549/NISE) |
-| esmfold2 image | ESMFold2 (GPU) | [esmfold2-apptainer](https://github.com/magnusbauer/esmfold2-apptainer) |
+| mpnn image | LASErMPNN (GPU) | [NISE-apptainer](#https://huggingface.co/benf549/NISE) |
+| esmfold2 image | ESMFold2 (GPU) | [esmfold2-apptainer](#https://github.com/magnusbauer/esmfold2-apptainer) |
 
 The esmfold2 image is only needed under `runtime.predictor: esmfold2`. Boltz-2
 is assumed to ship inside the mpnn image, which is a common arrangement; if
@@ -758,27 +758,17 @@ cleanly.
 
 ## Calibration
 
-**The thresholds in the examples are illustrative. They are not calibrated for
-your system and copying them is the most common way to get a campaign that
-selects nothing, or everything.**
 
-The reliable procedure:
+We recommend:
 
-1. Run one generation with a permissive or empty filter.
-2. Look at the distributions in `gen00/metrics.csv`.
-3. Set thresholds from what you actually see.
+1. Run two generation with a permissive or empty filter.
+2. Look at the distributions in `ledger.csv`.
+3. Set thresholds based on the results.
 
-Two specifics worth knowing before you start:
-
-**`chain_pair_iptm` is a harder score than `iptm`.** It measures one specific
-interface rather than the whole complex, and its useful range sits well below
-whole-complex iPTM. A 0.7 threshold copied from an `iptm` filter will reject
-everything.
-
-**iPTM is undefined for single-chain predictions.** It is computed from
-inter-chain predicted aligned error, so an apo variant with no partner and no
-ligand has no iPTM at all. Filtering on `iptm__<apo variant>` can never pass.
-Use `ptm`, `plddt_mean` or `chain_ptm.<i>` for single-chain variants.
+This will allow you to validate whether the parameters for
+sequence design and structure prediction are amenable to your problem
+and stable across iterations, as well to set filters that are
+sufficiently selective and permissive to give improvement. 
 
 ---
 
@@ -826,50 +816,6 @@ the fallback count, then look at `gen00/metrics.csv` and recalibrate. See
 
 ---
 
-## Extending the pipeline
-
-**A new metric source.** Write a handler in `metric_handlers.py` with the
-signature `(prediction, seed, metric, ctx) -> float`, register it in
-`SOURCE_HANDLERS`, and add its name to `VALID_METRIC_SOURCES` in `config.py`.
-`MetricContext` caches Kabsch superpositions, so several metrics sharing an
-`align_on` compute it once.
-
-**A new structure predictor.** Four places:
-
-1. an input builder, matching `build_boltz_yaml`'s keyword signature so
-   `predict.py` can dispatch without a second spec-resolution path;
-2. `runners.build_<predictor>_command()`;
-3. `score._find_<predictor>_outputs()`, returning
-   `(model_path, confidence_json_path)` per sample;
-4. `predict._prediction_dir_exists()`, which must agree with (3) — if the
-   resume check and the discovery function disagree, the pipeline either
-   re-runs completed work or silently treats real predictions as missing.
-
-Then add the name to `VALID_PREDICTORS` in `config.py` and a container role in
-`VALID_CONTAINER_ROLES`. Everything downstream — metric handlers, alignment,
-selection — is already predictor-agnostic.
-
-**A new execution backend.** `runners.py` builds commands; `phase.py` exposes
-one CLI subcommand per phase with documented stdout and exit-code contracts, so
-a new scheduler needs a shell driver calling those subcommands rather than
-changes to the Python.
-
----
-
-## Tests
-
-```bash
-python -m pytest tests/ -q
-```
-
-Coverage spans config validation and the deprecated-key translations, the
-backend and predictor matrix, variant overlay semantics, state atomicity, the
-`prep`/`collect` split, and `phase.py`'s stdout and exit-code contracts. One
-suite extracts the field-reading block from `slurm/submit_campaign.sh` as
-shipped and runs it against a stubbed field producer, so a regression in that
-shell parsing fails in CI rather than in a real submission.
-
----
 
 ## License and attribution
 
@@ -883,7 +829,8 @@ vendored here.
 
 See [ATTRIBUTION.md](ATTRIBUTION.md) for the upstream projects, the links to
 check before redistributing derived container images, and the citations to use
-if you publish work that relies on them.
+if you publish work that relies on them. LLMs, particularly Anthropic's Claude,
+were used in coding this workflow.
 
 ATTRIBUTION.md also carries this repository's disclosure on the use of large
 language models in its preparation.
