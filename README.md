@@ -13,7 +13,7 @@ or interact with other proteins or ligands.
   <img src="docs/tern.PNG" alt="the titular tern" width="400">
 </div>
 
-**LASErMPNN**[https://github.com/polizzilab/LASErMPNN] designs sequences
+[**LASErMPNN**](https://github.com/polizzilab/LASErMPNN) designs sequences
 onto a backbone, a structure predictor folds them, configurable metrics filter
 and rank the results, and the top designs' structures becomes the next
 generation's starting point.
@@ -29,8 +29,9 @@ This package was inspired by iterative optimization strategies, both as classica
 Rosetta and as developed for ligand binding by NISE (https://github.com/polizzilab/NISE), but it
 seeks to generalize across structure predictors and to accept multiple protein chains and parameters. 
 
-**Two structure predictors:** ESMFold2 or Boltz-2.
-**Two execution backends:** a SLURM cluster, or one machine with GPUs (for temporary cloud compute).
+The workflow is currently configured to use as structure predictors, ESMFold2 or Boltz-2, and as backends, 
+a cluster with a slurm scheduler or one machine with GPUs (for local or temporary cloud compute). Perhaps this too 
+shall be iteratively expanded and improved.
 
 ---
 
@@ -112,8 +113,8 @@ Three images, run as **siblings** rather than nested.
 | Role | Contents | Where it comes from |
 |---|---|---|
 | `designpipe.sif` | This package: orchestration, scoring, selection (CPU only) | `container/designpipe.def` |
-| mpnn image | LASErMPNN (GPU) | [NISE-apptainer](https://huggingface.co/benf549/NISE) |
-| esmfold2 image | ESMFold2 (GPU) | [esmfold2-apptainer](https://github.com/magnusbauer/esmfold2-apptainer) |
+| mpnn image | LASErMPNN (GPU) | [NISE-apptainer](#https://huggingface.co/benf549/NISE) |
+| esmfold2 image | ESMFold2 (GPU) | [esmfold2-apptainer](#https://github.com/magnusbauer/esmfold2-apptainer) |
 
 The esmfold2 image is only needed under `runtime.predictor: esmfold2`. Boltz-2
 is assumed to ship inside the mpnn image, which is a common arrangement; if
